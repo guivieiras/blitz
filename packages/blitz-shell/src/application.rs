@@ -63,12 +63,12 @@ impl<Rend: WindowRenderer> ApplicationHandler<BlitzShellEvent> for BlitzApplicat
         window_id: WindowId,
         event: WindowEvent,
     ) {
-        // Exit the app when window close is requested.
-        if matches!(event, WindowEvent::CloseRequested) {
-            // Drop window before exiting event loop
+        // Exit the app when a window is closing or already destroyed.
+        if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+            // Drop window before exiting event loop.
             // See https://github.com/rust-windowing/winit/issues/4135
-            let window = self.windows.remove(&window_id);
-            drop(window);
+            let removed = self.windows.remove(&window_id);
+            drop(removed);
             if self.windows.is_empty() {
                 event_loop.exit();
             }
