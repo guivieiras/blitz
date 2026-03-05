@@ -2168,6 +2168,7 @@ dependencies = [
  "futures-util",
  "keyboard-types 0.7.0",
  "manganis",
+ "peniko",
  "rustc-hash 1.1.0",
  "tokio",
  "tracing",

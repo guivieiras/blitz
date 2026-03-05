@@ -15,6 +15,14 @@ pub use anyrender_vello::{
     wgpu::{Features, Limits},
     CustomPaintSource, VelloRendererOptions, VelloWindowRenderer as InnerRenderer,
 };
+#[cfg(any(
+    feature = "vello",
+    all(
+        not(feature = "alt-renderer"),
+        not(all(target_os = "ios", target_abi = "sim"))
+    )
+))]
+use peniko::Color as VelloColor;
 
 #[cfg(any(
     feature = "vello-cpu-base",
@@ -69,6 +77,24 @@ impl Default for DioxusNativeWindowRenderer {
 
 impl DioxusNativeWindowRenderer {
     pub fn new() -> Self {
+        #[cfg(any(
+            feature = "vello",
+            all(
+                not(feature = "alt-renderer"),
+                not(all(target_os = "ios", target_abi = "sim"))
+            )
+        ))]
+        let vello_renderer = InnerRenderer::with_options(VelloRendererOptions {
+            base_color: VelloColor::TRANSPARENT,
+            ..Default::default()
+        });
+        #[cfg(not(any(
+            feature = "vello",
+            all(
+                not(feature = "alt-renderer"),
+                not(all(target_os = "ios", target_abi = "sim"))
+            )
+        )))]
         let vello_renderer = InnerRenderer::new();
         Self::with_inner_renderer(vello_renderer)
     }
@@ -84,6 +110,7 @@ impl DioxusNativeWindowRenderer {
         let vello_renderer = InnerRenderer::with_options(VelloRendererOptions {
             features,
             limits,
+            base_color: VelloColor::TRANSPARENT,
             ..Default::default()
         });
         Self::with_inner_renderer(vello_renderer)
