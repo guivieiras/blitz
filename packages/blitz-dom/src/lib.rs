@@ -21,13 +21,15 @@
 //! they want.
 //!
 
+#![allow(clippy::collapsible_if)]
+
 // TODO: Document features
 // ## Feature flags
 //  - `default`: Enables the features listed below.
 //  - `tracing`: Enables tracing support.
 
 pub const DEFAULT_CSS: &str = include_str!("../assets/default.css");
-pub(crate) const BULLET_FONT: &[u8] = include_bytes!("../assets/moz-bullet-font.otf");
+pub const BULLET_FONT: &[u8] = include_bytes!("../assets/moz-bullet-font.otf");
 
 const INCREMENTAL: bool = cfg!(feature = "incremental");
 const NON_INCREMENTAL: bool = !INCREMENTAL;
@@ -50,6 +52,8 @@ mod html;
 mod layout;
 mod mutator;
 mod query_selector;
+mod resolve;
+mod selection;
 /// Implementations that interact with servo's style engine
 mod stylo;
 mod stylo_to_cursor_icon;
@@ -64,7 +68,7 @@ pub mod util;
 mod accessibility;
 
 pub use config::DocumentConfig;
-pub use document::{BaseDocument, Document};
+pub use document::{BaseDocument, DocGuard, DocGuardMut, Document, PlainDocument};
 pub use markup5ever::{
     LocalName, Namespace, NamespaceStaticSet, Prefix, PrefixStaticSet, QualName, local_name,
     namespace_prefix, namespace_url, ns,

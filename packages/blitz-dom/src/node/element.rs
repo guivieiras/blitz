@@ -1,4 +1,5 @@
 use cssparser::ParserInput;
+use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name};
 use parley::{ContentWidths, FontContext, LayoutContext};
 use selectors::matching::QuirksMode;
@@ -18,7 +19,14 @@ use style_traits::ParsingMode;
 use url::Url;
 
 use super::{Attribute, Attributes};
+use crate::Document;
 use crate::layout::table::TableContext;
+
+macro_rules! local_names {
+    ($($name:tt),+) => {
+        [$(local_name!($name),)+]
+    };
+}
 
 #[derive(Debug, Clone)]
 pub struct ElementData {
@@ -75,8 +83,10 @@ pub enum SpecialElementType {
 }
 
 /// Heterogeneous data that depends on the element's type.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub enum SpecialElementData {
+    SubDocument(Box<dyn Document>),
+    /// A stylesheet
     Stylesheet(DocumentStyleSheet),
     /// An \<img\> element's image data
     Image(Box<ImageData>),
@@ -94,6 +104,23 @@ pub enum SpecialElementData {
     /// No data (for nodes that don't need any node-specific data)
     #[default]
     None,
+}
+
+impl Clone for SpecialElementData {
+    fn clone(&self) -> Self {
+        match self {
+            Self::SubDocument(_) => Self::None, // TODO
+            Self::Stylesheet(data) => Self::Stylesheet(data.clone()),
+            Self::Image(data) => Self::Image(data.clone()),
+            Self::Canvas(data) => Self::Canvas(data.clone()),
+            Self::TableRoot(data) => Self::TableRoot(data.clone()),
+            Self::TextInput(data) => Self::TextInput(data.clone()),
+            Self::CheckboxInput(data) => Self::CheckboxInput(*data),
+            #[cfg(feature = "file_input")]
+            Self::FileInput(data) => Self::FileInput(data.clone()),
+            Self::None => Self::None,
+        }
+    }
 }
 
 impl SpecialElementData {
@@ -145,6 +172,10 @@ impl ElementData {
         self.attrs.iter().any(|attr| name == attr.name.local)
     }
 
+    pub fn can_be_disabled(&self) -> bool {
+        local_names!("button", "input", "select", "textarea").contains(&self.name.local)
+    }
+
     pub fn image_data(&self) -> Option<&ImageData> {
         match &self.special_data {
             SpecialElementData::Image(data) => Some(&**data),
@@ -180,17 +211,23 @@ impl ElementData {
         }
     }
 
-    #[cfg(feature = "svg")]
-    pub fn svg_data(&self) -> Option<&usvg::Tree> {
-        match self.image_data()? {
-            ImageData::Svg(data) => Some(data),
+    pub fn sub_doc_data(&self) -> Option<&dyn Document> {
+        match &self.special_data {
+            SpecialElementData::SubDocument(data) => Some(data.as_ref()),
+            _ => None,
+        }
+    }
+
+    pub fn sub_doc_data_mut(&mut self) -> Option<&mut dyn Document> {
+        match &mut self.special_data {
+            SpecialElementData::SubDocument(data) => Some(data.as_mut()),
             _ => None,
         }
     }
 
     #[cfg(feature = "svg")]
-    pub fn svg_data_mut(&mut self) -> Option<&mut usvg::Tree> {
-        match self.image_data_mut()? {
+    pub fn svg_data(&self) -> Option<&usvg::Tree> {
+        match self.image_data()? {
             ImageData::Svg(data) => Some(data),
             _ => None,
         }
@@ -243,32 +280,34 @@ impl ElementData {
     pub fn flush_is_focussable(&mut self) {
         let disabled: bool = self.attr_parsed(local_name!("disabled")).unwrap_or(false);
         let tabindex: Option<i32> = self.attr_parsed(local_name!("tabindex"));
+        let contains_sub_document: bool = self.sub_doc_data().is_some();
 
-        self.is_focussable = !disabled
-            && match tabindex {
-                Some(index) => index >= 0,
-                None => {
-                    // Some focusable HTML elements have a default tabindex value of 0 set under the hood by the user agent.
-                    // These elements are:
-                    //   - <a> or <area> with href attribute
-                    //   - <button>, <frame>, <iframe>, <input>, <object>, <select>, <textarea>, and SVG <a> element
-                    //   - <summary> element that provides summary for a <details> element.
+        self.is_focussable = contains_sub_document
+            || (!disabled
+                && match tabindex {
+                    Some(index) => index >= 0,
+                    None => {
+                        // Some focusable HTML elements have a default tabindex value of 0 set under the hood by the user agent.
+                        // These elements are:
+                        //   - <a> or <area> with href attribute
+                        //   - <button>, <frame>, <iframe>, <input>, <object>, <select>, <textarea>, and SVG <a> element
+                        //   - <summary> element that provides summary for a <details> element.
 
-                    if [local_name!("a"), local_name!("area")].contains(&self.name.local) {
-                        self.attr(local_name!("href")).is_some()
-                    } else {
-                        const DEFAULT_FOCUSSABLE_ELEMENTS: [LocalName; 6] = [
-                            local_name!("button"),
-                            local_name!("input"),
-                            local_name!("select"),
-                            local_name!("textarea"),
-                            local_name!("frame"),
-                            local_name!("iframe"),
-                        ];
-                        DEFAULT_FOCUSSABLE_ELEMENTS.contains(&self.name.local)
+                        if [local_name!("a"), local_name!("area")].contains(&self.name.local) {
+                            self.attr(local_name!("href")).is_some()
+                        } else {
+                            const DEFAULT_FOCUSSABLE_ELEMENTS: [LocalName; 6] = [
+                                local_name!("button"),
+                                local_name!("input"),
+                                local_name!("select"),
+                                local_name!("textarea"),
+                                local_name!("frame"),
+                                local_name!("iframe"),
+                            ];
+                            DEFAULT_FOCUSSABLE_ELEMENTS.contains(&self.name.local)
+                        }
                     }
-                }
-            }
+                })
     }
 
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
@@ -289,7 +328,7 @@ impl ElementData {
         value: &str,
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
-    ) {
+    ) -> bool {
         let context = ParserContext::new(
             Origin::Author,
             &url_extra_data,
@@ -302,8 +341,9 @@ impl ElementData {
         );
 
         let Ok(property_id) = PropertyId::parse(name, &context) else {
-            eprintln!("Warning: unsupported property {name}");
-            return;
+            #[cfg(feature = "tracing")]
+            tracing::warn!(property = name, "Unsupported property");
+            return false;
         };
         let mut source_property_declaration = SourcePropertyDeclaration::default();
         let mut input = ParserInput::new(value);
@@ -314,8 +354,9 @@ impl ElementData {
             &context,
             &mut parser,
         ) else {
-            eprintln!("Warning: invalid property value for {name}: {value}");
-            return;
+            #[cfg(feature = "tracing")]
+            tracing::warn!(property = name, value, "Invalid property value");
+            return false;
         };
 
         if self.style_attribute.is_none() {
@@ -326,6 +367,8 @@ impl ElementData {
             .unwrap()
             .write_with(&mut guard.write())
             .extend(source_property_declaration.drain(), Importance::Normal);
+
+        true
     }
 
     pub fn remove_style_property(
@@ -333,7 +376,7 @@ impl ElementData {
         name: &str,
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
-    ) {
+    ) -> bool {
         let context = ParserContext::new(
             Origin::Author,
             &url_extra_data,
@@ -345,8 +388,9 @@ impl ElementData {
             None,
         );
         let Ok(property_id) = PropertyId::parse(name, &context) else {
-            eprintln!("Warning: unsupported property {name}");
-            return;
+            #[cfg(feature = "tracing")]
+            tracing::warn!(property = name, "Unsupported property");
+            return false;
         };
 
         if let Some(style) = &mut self.style_attribute {
@@ -354,8 +398,19 @@ impl ElementData {
             let style = style.write_with(&mut guard);
             if let Some(index) = style.first_declaration_to_remove(&property_id) {
                 style.remove_property(&property_id, index);
+                return true;
             }
         }
+
+        false
+    }
+
+    pub fn set_sub_document(&mut self, sub_document: Box<dyn Document>) {
+        self.special_data = SpecialElementData::SubDocument(sub_document);
+    }
+
+    pub fn remove_sub_document(&mut self) {
+        self.special_data = SpecialElementData::None;
     }
 
     pub fn take_inline_layout(&mut self) -> Option<Box<TextLayout>> {
@@ -375,21 +430,21 @@ impl ElementData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RasterImageData {
     /// The width of the image
     pub width: u32,
     /// The height of the image
     pub height: u32,
     /// The raw image data in RGBA8 format
-    pub data: Arc<Vec<u8>>,
+    pub data: Blob<u8>,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
         Self {
             width,
             height,
-            data,
+            data: Blob::new(data),
         }
     }
 }
@@ -398,13 +453,13 @@ impl RasterImageData {
 pub enum ImageData {
     Raster(RasterImageData),
     #[cfg(feature = "svg")]
-    Svg(Box<usvg::Tree>),
+    Svg(Arc<usvg::Tree>),
     None,
 }
 #[cfg(feature = "svg")]
 impl From<usvg::Tree> for ImageData {
     fn from(value: usvg::Tree) -> Self {
-        Self::Svg(Box::new(value))
+        Self::Svg(Arc::new(value))
     }
 }
 
@@ -479,6 +534,7 @@ pub struct CanvasData {
 impl std::fmt::Debug for SpecialElementData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SpecialElementData::SubDocument(_) => f.write_str("NodeSpecificData::SubDocument"),
             SpecialElementData::Stylesheet(_) => f.write_str("NodeSpecificData::Stylesheet"),
             SpecialElementData::Image(data) => match **data {
                 ImageData::Raster(_) => f.write_str("NodeSpecificData::Image(Raster)"),

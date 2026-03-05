@@ -1,15 +1,19 @@
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
 use bitflags::bitflags;
-use blitz_traits::events::{BlitzMouseButtonEvent, DomEventData, HitResult};
+use blitz_traits::events::{
+    BlitzPointerEvent, BlitzPointerId, DomEventData, HitResult, PointerCoords,
+};
+use blitz_traits::shell::ShellProvider;
 use html_escape::encode_quoted_attribute_to_string;
 use keyboard_types::Modifiers;
 use markup5ever::{LocalName, local_name};
-use parley::Cluster;
+use parley::{BreakReason, Cluster, ClusterSide};
 use selectors::matching::ElementSelectorFlags;
 use slab::Slab;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use style::Atom;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
@@ -25,6 +29,9 @@ use taffy::{
     Cache,
     prelude::{Layout, Style},
 };
+
+use crate::Document;
+use crate::layout::damage::HoistedPaintChildren;
 
 use super::{Attribute, ElementData};
 
@@ -86,6 +93,7 @@ pub struct Node {
     pub layout_children: RefCell<Option<Vec<usize>>>,
     /// The same as layout_children, but sorted by z-index
     pub paint_children: RefCell<Option<Vec<usize>>>,
+    pub stacking_context: Option<Box<HoistedPaintChildren>>,
 
     // Flags
     pub flags: NodeFlags,
@@ -96,7 +104,7 @@ pub struct Node {
     // This little bundle of joy is our style data from stylo and a lock guard that allows access to it
     // TODO: See if guard can be hoisted to a higher level
     pub stylo_element_data: AtomicRefCell<Option<StyloElementData>>,
-    pub selector_flags: AtomicRefCell<ElementSelectorFlags>,
+    pub selector_flags: Cell<ElementSelectorFlags>,
     pub guard: SharedRwLock,
     pub element_state: ElementState,
 
@@ -108,6 +116,9 @@ pub struct Node {
     pub style: Style<Atom>,
     pub has_snapshot: bool,
     pub snapshot_handled: AtomicBool,
+    /// Whether any descendant of this node needs restyling.
+    /// Used by Stylo's incremental style traversal to skip unchanged subtrees.
+    pub dirty_descendants: AtomicBool,
     pub display_constructed_as: StyloDisplay,
     pub cache: Cache,
     pub unrounded_layout: Layout,
@@ -125,6 +136,22 @@ impl Node {
         guard: SharedRwLock,
         data: NodeData,
     ) -> Self {
+        // The element state needs to be modified if the element is disabled
+        let state = match &data {
+            NodeData::Element(data) => {
+                let mut state = ElementState::empty();
+                if data.can_be_disabled() {
+                    state.insert(match data.has_attr(local_name!("disabled")) {
+                        true => ElementState::DISABLED,
+                        false => ElementState::ENABLED,
+                    })
+                }
+
+                state
+            }
+            _ => ElementState::empty(),
+        };
+
         Self {
             tree,
 
@@ -134,14 +161,15 @@ impl Node {
             layout_parent: Cell::new(None),
             layout_children: RefCell::new(None),
             paint_children: RefCell::new(None),
+            stacking_context: None,
 
             flags: NodeFlags::empty(),
             data,
 
             stylo_element_data: Default::default(),
-            selector_flags: AtomicRefCell::new(ElementSelectorFlags::empty()),
+            selector_flags: Cell::new(ElementSelectorFlags::empty()),
             guard,
-            element_state: ElementState::empty(),
+            element_state: state,
 
             before: None,
             after: None,
@@ -149,6 +177,7 @@ impl Node {
             style: Default::default(),
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
+            dirty_descendants: AtomicBool::new(true),
             display_constructed_as: StyloDisplay::Block,
             cache: Cache::new(),
             unrounded_layout: Layout::new(),
@@ -211,6 +240,13 @@ impl Node {
         }
     }
 
+    pub fn is_whitespace_node(&self) -> bool {
+        match &self.data {
+            NodeData::Text(data) => data.content.chars().all(|c| c.is_ascii_whitespace()),
+            _ => false,
+        }
+    }
+
     pub fn is_focussable(&self) -> bool {
         self.data
             .downcast_element()
@@ -221,6 +257,48 @@ impl Node {
     pub fn set_restyle_hint(&self, hint: RestyleHint) {
         if let Some(element_data) = self.stylo_element_data.borrow_mut().as_mut() {
             element_data.hint.insert(hint);
+        }
+        // Mark all ancestors as having dirty descendants so the style traversal
+        // will visit this node's subtree
+        self.mark_ancestors_dirty();
+    }
+
+    /// Returns whether this node has any descendants that need restyling.
+    pub fn has_dirty_descendants(&self) -> bool {
+        self.dirty_descendants.load(Ordering::Relaxed)
+    }
+
+    /// Sets the dirty_descendants flag on this node.
+    pub fn set_dirty_descendants(&self) {
+        self.dirty_descendants.store(true, Ordering::Relaxed);
+    }
+
+    /// Clears the dirty_descendants flag on this node.
+    pub fn unset_dirty_descendants(&self) {
+        self.dirty_descendants.store(false, Ordering::Relaxed);
+    }
+
+    /// Set appropriate damage for Stylo when an element's style attribute is updated
+    pub(crate) fn mark_style_attr_updated(&mut self) {
+        if let Some(data) = &mut self.stylo_element_data.get_mut() {
+            data.hint |= RestyleHint::RESTYLE_STYLE_ATTRIBUTE;
+            self.set_dirty_descendants();
+        }
+    }
+
+    /// Marks all ancestors of this node as having dirty descendants.
+    /// This propagates the dirty flag up the tree so that the style traversal
+    /// knows to visit the subtree containing this node.
+    pub fn mark_ancestors_dirty(&self) {
+        let mut current_id = self.parent;
+        while let Some(parent_id) = current_id {
+            let parent = &self.tree()[parent_id];
+            // If this ancestor already has dirty_descendants set, we can stop
+            // because all further ancestors must also have it set
+            if parent.dirty_descendants.swap(true, Ordering::Relaxed) {
+                break;
+            }
+            current_id = parent.parent;
         }
     }
 
@@ -281,16 +359,40 @@ impl Node {
         self.element_state.contains(ElementState::HOVER)
     }
 
-    pub fn focus(&mut self) {
+    pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
         self.element_state
             .insert(ElementState::FOCUS | ElementState::FOCUSRING);
         self.set_restyle_hint(RestyleHint::restyle_subtree());
+
+        // If focussing a text input, enable IME and set IME area
+        if self
+            .element_data()
+            .and_then(|elem| elem.text_input_data())
+            .is_some()
+        {
+            shell_provider.set_ime_enabled(true);
+            let mut pos = self.absolute_position(0.0, 0.0);
+            pos.x += self.final_layout.content_box_x();
+            pos.y += self.final_layout.content_box_y();
+            let width = self.final_layout.content_box_width();
+            let height = self.final_layout.content_box_height();
+            shell_provider.set_ime_cursor_area(pos.x, pos.y, width, height);
+        }
     }
 
-    pub fn blur(&mut self) {
+    pub fn blur(&mut self, shell_provider: Arc<dyn ShellProvider>) {
         self.element_state
             .remove(ElementState::FOCUS | ElementState::FOCUSRING);
         self.set_restyle_hint(RestyleHint::restyle_subtree());
+
+        // If blurring a text input, disable IME
+        if self
+            .element_data()
+            .and_then(|elem| elem.text_input_data())
+            .is_some()
+        {
+            shell_provider.set_ime_enabled(false);
+        }
     }
 
     pub fn is_focussed(&self) -> bool {
@@ -309,6 +411,62 @@ impl Node {
 
     pub fn is_active(&self) -> bool {
         self.element_state.contains(ElementState::ACTIVE)
+    }
+
+    // Marks the node as disabled if it can be.
+    // It does not disable any children which should be disabled as well (relevant for the `select` element).
+    pub fn disable(&mut self) {
+        if self
+            .data
+            .downcast_element()
+            .is_some_and(|data| data.can_be_disabled())
+        {
+            self.element_state.insert(ElementState::DISABLED);
+            self.element_state.remove(ElementState::ENABLED);
+        }
+        self.set_restyle_hint(RestyleHint::restyle_subtree());
+    }
+
+    // Marks the node as enabled if it can be.
+    // It does not enable any children which should be enabled as well (relevant for the `select` element).
+    pub fn enable(&mut self) {
+        if self
+            .data
+            .downcast_element()
+            .is_some_and(|data| data.can_be_disabled())
+        {
+            self.element_state.insert(ElementState::ENABLED);
+            self.element_state.remove(ElementState::DISABLED);
+        }
+        self.set_restyle_hint(RestyleHint::restyle_subtree());
+    }
+
+    pub fn subdoc(&self) -> Option<&dyn Document> {
+        self.element_data().and_then(|el| el.sub_doc_data())
+    }
+
+    pub fn subdoc_mut(&mut self) -> Option<&mut dyn Document> {
+        self.element_data_mut().and_then(|el| el.sub_doc_data_mut())
+    }
+
+    pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
+        // For single-line inputs, add an offset to vertically center the text input layout
+        // within the content box of it's node.
+        if let Some(input_data) = self
+            .data
+            .downcast_element()
+            .and_then(|el| el.text_input_data())
+        {
+            if !input_data.is_multiline {
+                let content_box_height = self.final_layout.content_box_height();
+                let input_height = input_data.editor.try_layout().unwrap().height() / scale as f32;
+                let y_offset = ((content_box_height - input_height) / 2.0).max(0.0);
+
+                return y_offset as f64;
+            }
+        }
+
+        0.0
     }
 }
 
@@ -705,6 +863,39 @@ impl Node {
             .unwrap_or(0)
     }
 
+    // https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Stacking_context#features_creating_stacking_contexts
+    pub fn is_stacking_context_root(&self, is_flex_or_grid_item: bool) -> bool {
+        let Some(style) = self.primary_styles() else {
+            return false;
+        };
+
+        let position = style.clone_position();
+        let has_z_index = !style.clone_z_index().is_auto();
+
+        if style.clone_opacity() != 1.0 {
+            return true;
+        }
+
+        let position_based = match position {
+            Position::Fixed | Position::Sticky => true,
+            Position::Relative | Position::Absolute => has_z_index,
+            Position::Static => has_z_index && is_flex_or_grid_item,
+        };
+        if position_based {
+            return true;
+        }
+
+        // TODO: mix-blend-mode
+        // TODO: transforms
+        // TODO: filter
+        // TODO: clip-path
+        // TODO: mask
+        // TODO: isolation
+        // TODO: contain
+
+        false
+    }
+
     /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
     ///    - None if the position is outside of this node's bounds
     ///    - Some(HitResult) if the position is within the node but doesn't match any children
@@ -714,6 +905,18 @@ impl Node {
     /// TODO: z-index
     /// (If multiple children are positioned at the position then a random one will be recursed into)
     pub fn hit(&self, x: f32, y: f32) -> Option<HitResult> {
+        use style::computed_values::visibility::T as Visibility;
+
+        // Don't hit on visbility:hidden elements
+        if let Some(style) = self.primary_styles() {
+            if matches!(
+                style.clone_visibility(),
+                Visibility::Hidden | Visibility::Collapse
+            ) {
+                return None;
+            }
+        }
+
         let mut x = x - self.final_layout.location.x + self.scroll_offset.x as f32;
         let mut y = y - self.final_layout.location.y + self.scroll_offset.y as f32;
 
@@ -729,7 +932,18 @@ impl Node {
             || y < 0.0
             || y > content_size.height + self.scroll_offset.y as f32);
 
-        if !matches_self && !matches_content {
+        let matches_hoisted_content = match &self.stacking_context {
+            Some(sc) => {
+                let content_area = sc.content_area;
+                x >= content_area.left + self.scroll_offset.x as f32
+                    && x <= content_area.right + self.scroll_offset.x as f32
+                    && y >= content_area.top + self.scroll_offset.y as f32
+                    && y <= content_area.bottom + self.scroll_offset.y as f32
+            }
+            None => false,
+        };
+
+        if !matches_self && !matches_content && !matches_hoisted_content {
             return None;
         }
 
@@ -742,38 +956,130 @@ impl Node {
             y -= content_box_offset.y;
         }
 
-        // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
-        self.paint_children
-            .borrow()
-            .iter()
-            .flatten()
-            .rev()
-            .find_map(|&i| self.with(i).hit(x, y))
-            .or_else(|| {
-                if self.flags.is_inline_root() {
-                    let element_data = &self.element_data().unwrap();
-                    let layout = &element_data.inline_layout_data.as_ref().unwrap().layout;
-                    let scale = layout.scale();
-
-                    Cluster::from_point(layout, x * scale, y * scale).and_then(|(cluster, _)| {
-                        let style_index = cluster.glyphs().next()?.style_index();
-                        let node_id = layout.styles()[style_index].brush.id;
-                        Some(HitResult { node_id, x, y })
-                    })
-                } else {
-                    None
+        // Positive z_index hoisted children
+        if matches_hoisted_content {
+            if let Some(hoisted) = &self.stacking_context {
+                for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
+                    let x = x - hoisted_child.position.x;
+                    let y = y - hoisted_child.position.y;
+                    if let Some(hit) = self.with(hoisted_child.node_id).hit(x, y) {
+                        return Some(hit);
+                    }
                 }
-            })
-            .or(Some(HitResult {
+            }
+        }
+
+        // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
+        for child_id in self.paint_children.borrow().iter().flatten().rev() {
+            if let Some(hit) = self.with(*child_id).hit(x, y) {
+                return Some(hit);
+            }
+        }
+
+        // Negative z_index hoisted children
+        if matches_hoisted_content {
+            if let Some(hoisted) = &self.stacking_context {
+                for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
+                    let x = x - hoisted_child.position.x;
+                    let y = y - hoisted_child.position.y;
+                    if let Some(hit) = self.with(hoisted_child.node_id).hit(x, y) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+
+        // Inline children
+        if self.flags.is_inline_root() {
+            let element_data = &self.element_data().unwrap();
+            if let Some(ild) = element_data.inline_layout_data.as_ref() {
+                let layout = &ild.layout;
+                let scale = layout.scale();
+
+                if let Some((cluster, _side)) =
+                    Cluster::from_point_exact(layout, x * scale, y * scale)
+                {
+                    let style_index = cluster.glyphs().next()?.style_index();
+                    let node_id = layout.styles()[style_index].brush.id;
+                    return Some(HitResult {
+                        node_id,
+                        x,
+                        y,
+                        is_text: true,
+                    });
+                }
+            }
+        }
+
+        // Self (this node)
+        if matches_self {
+            return Some(HitResult {
                 node_id: self.id,
                 x,
                 y,
-            })
-            .filter(|_| matches_self))
+                is_text: false,
+            });
+        }
+
+        None
     }
 
-    /// Computes the Document-relative coordinates of the Node
-    pub fn absolute_position(&self, x: f32, y: f32) -> taffy::Point<f32> {
+    /// Find the inline root ancestor of this node (or self if this is an inline root).
+    /// Returns None if no inline root ancestor exists.
+    pub fn inline_root_ancestor(&self) -> Option<&Node> {
+        let mut node = self;
+        loop {
+            if node.flags.is_inline_root() {
+                return Some(node);
+            }
+            match node.layout_parent.get() {
+                Some(id) => node = self.with(id),
+                None => return None,
+            }
+        }
+    }
+
+    /// Get the text byte offset at a given point, using coordinates already transformed
+    /// to be relative to this inline root's content box.
+    /// Returns Some(byte_offset) if the point hits text, None otherwise.
+    pub fn text_offset_at_point(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.flags.is_inline_root() {
+            return None;
+        }
+
+        let element_data = self.element_data()?;
+        let inline_layout = element_data.inline_layout_data.as_ref()?;
+        let layout = &inline_layout.layout;
+        let scale = layout.scale();
+
+        // Use Parley's cluster hit testing (from_point is more forgiving than from_point_exact)
+        let (cluster, side) = Cluster::from_point(layout, x * scale, y * scale)?;
+
+        // Determine byte offset based on which side of the cluster was clicked
+        // For LTR text: left side = start of cluster, right side = end of cluster
+        // For RTL text: left side = end of cluster, right side = start of cluster
+        // Also, explicit line breaks should always use start to avoid cursor appearing on next line
+        let is_leading = side == ClusterSide::Left;
+        let offset = if cluster.is_rtl() {
+            if is_leading {
+                cluster.text_range().end
+            } else {
+                cluster.text_range().start
+            }
+        } else {
+            // LTR text
+            if is_leading || cluster.is_line_break() == Some(BreakReason::Explicit) {
+                cluster.text_range().start
+            } else {
+                cluster.text_range().end
+            }
+        };
+
+        Some(offset)
+    }
+
+    /// Computes the Document-relative coordinates of the `Node`
+    pub fn absolute_position(&self, x: f32, y: f32) -> crate::util::Point<f32> {
         let x = x + self.final_layout.location.x - self.scroll_offset.x as f32;
         let y = y + self.final_layout.location.y - self.scroll_offset.y as f32;
 
@@ -781,7 +1087,7 @@ impl Node {
         self.layout_parent
             .get()
             .map(|i| self.with(i).absolute_position(x, y))
-            .unwrap_or(taffy::Point { x, y })
+            .unwrap_or(crate::util::Point { x, y })
     }
 
     /// Creates a synthetic click event
@@ -789,17 +1095,28 @@ impl Node {
         DomEventData::Click(self.synthetic_click_event_data(mods))
     }
 
-    pub fn synthetic_click_event_data(&self, mods: Modifiers) -> BlitzMouseButtonEvent {
+    pub fn synthetic_click_event_data(&self, mods: Modifiers) -> BlitzPointerEvent {
         let absolute_position = self.absolute_position(0.0, 0.0);
         let x = absolute_position.x + (self.final_layout.size.width / 2.0);
         let y = absolute_position.y + (self.final_layout.size.height / 2.0);
 
-        BlitzMouseButtonEvent {
-            x,
-            y,
+        BlitzPointerEvent {
+            id: BlitzPointerId::Mouse,
+            is_primary: true,
+            coords: PointerCoords {
+                page_x: x,
+                page_y: y,
+
+                // TODO: should these be different?
+                screen_x: x,
+                screen_y: y,
+                client_x: x,
+                client_y: y,
+            },
             mods,
             button: Default::default(),
             buttons: Default::default(),
+            details: Default::default(),
         }
     }
 }
@@ -828,5 +1145,93 @@ impl std::fmt::Debug for Node {
             // .field("unrounded_layout", &self.unrounded_layout)
             // .field("final_layout", &self.final_layout)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use style_dom::ElementState;
+
+    use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, qual_name};
+
+    #[test]
+    fn create_node_with_disabled_attr() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let node = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("button"),
+            vec![Attribute {
+                name: qual_name!("disabled"),
+                value: "".into(),
+            }],
+        )));
+        let node = document.get_node(node).unwrap();
+
+        assert!(
+            node.element_state.contains(ElementState::DISABLED),
+            "form node is disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is not enabled"
+        );
+    }
+
+    #[test]
+    fn ignore_disabled_attr_content() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let node = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("button"),
+            vec![Attribute {
+                name: qual_name!("disabled"),
+                value: "false".into(),
+            }],
+        )));
+        let node = document.get_node(node).unwrap();
+
+        assert!(
+            node.element_state.contains(ElementState::DISABLED),
+            "form node is disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is not enabled"
+        );
+    }
+
+    #[test]
+    fn create_node_with_ignored_disable() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let node = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("a"),
+            vec![Attribute {
+                name: qual_name!("disabled"),
+                value: "".into(),
+            }],
+        )));
+        let node = document.get_node(node).unwrap();
+
+        assert!(
+            !node.element_state.contains(ElementState::DISABLED),
+            "Non form node cannot be disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "Non form node cannot be enabled"
+        );
+    }
+
+    #[test]
+    fn create_empty_enabled_node() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let node = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("button"),
+            vec![],
+        )));
+        let node = document.get_node(node).unwrap();
+
+        assert!(
+            node.element_state.contains(ElementState::ENABLED),
+            "Button should be enabled by default"
+        );
     }
 }

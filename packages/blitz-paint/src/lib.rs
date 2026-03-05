@@ -1,6 +1,8 @@
 //! Paint a [`blitz_dom::BaseDocument`] by pushing [`anyrender`] drawing commands into
 //! an impl [`anyrender::PaintScene`].
 
+#![allow(clippy::collapsible_if)]
+
 mod color;
 mod debug_overlay;
 mod gradient;
@@ -11,8 +13,7 @@ mod sizing;
 mod text;
 
 use anyrender::PaintScene;
-use blitz_dom::BaseDocument;
-use layers::reset_layer_stats;
+use blitz_dom::{BaseDocument, util::Color};
 use render::BlitzDomPainter;
 
 /// Paint a [`blitz_dom::BaseDocument`] by pushing drawing commands into
@@ -30,17 +31,11 @@ pub fn paint_scene(
     scale: f64,
     width: u32,
     height: u32,
+    x_offset: u32,
+    y_offset: u32,
 ) {
-    reset_layer_stats();
-
-    let devtools = *dom.devtools();
-    let generator = BlitzDomPainter {
-        dom,
-        scale,
-        width,
-        height,
-        devtools,
-    };
+    let generator =
+        BlitzDomPainter::new(dom, scale, width, height, x_offset as f64, y_offset as f64);
     generator.paint_scene(scene);
 
     // println!(
@@ -50,3 +45,5 @@ pub fn paint_scene(
     //     CLIPS_WANTED.load(atomic::Ordering::SeqCst)
     // );
 }
+
+const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);

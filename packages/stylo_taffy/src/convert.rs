@@ -9,13 +9,14 @@ pub(crate) mod stylo {
     pub(crate) use style::properties::longhands::position::computed_value::T as Position;
     pub(crate) use style::values::computed::length_percentage::CalcLengthPercentage;
     pub(crate) use style::values::computed::length_percentage::Unpacked as UnpackedLengthPercentage;
-    pub(crate) use style::values::computed::{LengthPercentage, Percentage};
+    pub(crate) use style::values::computed::{BorderSideWidth, LengthPercentage, Percentage};
     pub(crate) use style::values::generics::NonNegative;
     pub(crate) use style::values::generics::length::{
         GenericLengthPercentageOrNormal, GenericMargin, GenericMaxSize, GenericSize,
     };
     pub(crate) use style::values::generics::position::{Inset as GenericInset, PreferredRatio};
     pub(crate) use style::values::specified::align::{AlignFlags, ContentDistribution};
+    pub(crate) use style::values::specified::border::BorderStyle;
     pub(crate) use style::values::specified::box_::{
         Display, DisplayInside, DisplayOutside, Overflow,
     };
@@ -28,6 +29,9 @@ pub(crate) mod stylo {
     pub(crate) type MaxSize = GenericMaxSize<NonNegative<LengthPercentage>>;
 
     pub(crate) type Gap = GenericLengthPercentageOrNormal<NonNegative<LengthPercentage>>;
+
+    #[cfg(feature = "floats")]
+    pub(crate) use style::values::computed::{Clear, Float};
 
     #[cfg(feature = "flexbox")]
     pub(crate) use style::{
@@ -118,6 +122,17 @@ pub fn margin(val: &stylo::MarginVal) -> taffy::LengthPercentageAuto {
         stylo::MarginVal::AnchorSizeFunction(_) => unreachable!(),
         stylo::MarginVal::AnchorContainingCalcFunction(_) => unreachable!(),
     }
+}
+
+#[inline]
+pub fn border(
+    width: &stylo::BorderSideWidth,
+    style: stylo::BorderStyle,
+) -> taffy::LengthPercentage {
+    if style.none_or_hidden() {
+        return taffy::style_helpers::zero();
+    }
+    taffy::style_helpers::length(width.0.to_f32_px())
 }
 
 #[inline]
@@ -328,6 +343,33 @@ pub fn flex_wrap(input: stylo::FlexWrap) -> taffy::FlexWrap {
         stylo::FlexWrap::Wrap => taffy::FlexWrap::Wrap,
         stylo::FlexWrap::WrapReverse => taffy::FlexWrap::WrapReverse,
         stylo::FlexWrap::Nowrap => taffy::FlexWrap::NoWrap,
+    }
+}
+
+#[inline]
+#[cfg(feature = "floats")]
+pub fn float(input: stylo::Float) -> taffy::Float {
+    match input {
+        stylo::Float::Left => taffy::Float::Left,
+        stylo::Float::Right => taffy::Float::Right,
+        stylo::Float::None => taffy::Float::None,
+
+        stylo::Float::InlineStart => taffy::Float::Left,
+        stylo::Float::InlineEnd => taffy::Float::Right,
+    }
+}
+
+#[inline]
+#[cfg(feature = "floats")]
+pub fn clear(input: stylo::Clear) -> taffy::Clear {
+    match input {
+        stylo::Clear::Left => taffy::Clear::Left,
+        stylo::Clear::Right => taffy::Clear::Right,
+        stylo::Clear::Both => taffy::Clear::Both,
+        stylo::Clear::None => taffy::Clear::None,
+
+        stylo::Clear::InlineStart => taffy::Clear::Left,
+        stylo::Clear::InlineEnd => taffy::Clear::Right,
     }
 }
 
@@ -555,6 +597,11 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         },
         scrollbar_width: 0.0,
 
+        #[cfg(feature = "floats")]
+        float: self::float(style.clone_float()),
+        #[cfg(feature = "floats")]
+        clear: self::clear(style.clone_clear()),
+
         size: taffy::Size {
             width: self::dimension(&pos.width),
             height: self::dimension(&pos.height),
@@ -588,10 +635,10 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
             bottom: self::length_percentage(&padding.padding_bottom.0),
         },
         border: taffy::Rect {
-            left: taffy::style_helpers::length(border.border_left_width.to_f32_px()),
-            right: taffy::style_helpers::length(border.border_right_width.to_f32_px()),
-            top: taffy::style_helpers::length(border.border_top_width.to_f32_px()),
-            bottom: taffy::style_helpers::length(border.border_bottom_width.to_f32_px()),
+            left: self::border(&border.border_left_width, border.border_left_style),
+            right: self::border(&border.border_right_width, border.border_right_style),
+            top: self::border(&border.border_top_width, border.border_top_style),
+            bottom: self::border(&border.border_bottom_width, border.border_bottom_style),
         },
 
         // Gap
@@ -603,17 +650,17 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
 
         // Alignment
         #[cfg(any(feature = "flexbox", feature = "grid"))]
-        align_content: self::content_alignment(pos.align_content.0),
+        align_content: self::content_alignment(pos.align_content),
         #[cfg(any(feature = "flexbox", feature = "grid"))]
-        justify_content: self::content_alignment(pos.justify_content.0),
+        justify_content: self::content_alignment(pos.justify_content),
         #[cfg(any(feature = "flexbox", feature = "grid"))]
         align_items: self::item_alignment(pos.align_items.0),
         #[cfg(any(feature = "flexbox", feature = "grid"))]
-        align_self: self::item_alignment((pos.align_self.0).0),
+        align_self: self::item_alignment(pos.align_self.0),
         #[cfg(feature = "grid")]
-        justify_items: self::item_alignment(pos.justify_items.computed.0),
+        justify_items: self::item_alignment((pos.justify_items.computed.0).0),
         #[cfg(feature = "grid")]
-        justify_self: self::item_alignment((pos.justify_self.0).0),
+        justify_self: self::item_alignment(pos.justify_self.0),
         #[cfg(feature = "block")]
         text_align: self::text_align(style.clone_text_align()),
 

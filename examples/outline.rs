@@ -4,7 +4,7 @@
 use dioxus::prelude::*;
 
 fn main() {
-    mini_dxn::launch(app);
+    dioxus_native::launch(app);
 }
 
 fn app() -> Element {
@@ -14,9 +14,7 @@ fn app() -> Element {
         div { "padd           " }
         div { "padd           " }
         div { "padd           " }
-        div {
-            class: "colorful",
-            id: "a",
+        div { class: "colorful", id: "a",
             div { "Dioxus12312312312321" }
             div { "Dioxus12312312312321" }
             div { "Dioxus12312312312321" }

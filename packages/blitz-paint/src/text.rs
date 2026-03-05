@@ -1,24 +1,21 @@
 use anyrender::PaintScene;
 use blitz_dom::{BaseDocument, node::TextBrush, util::ToColorColor};
-use kurbo::{Affine, Point, Stroke};
-use parley::{Line, PositionedLayoutItem};
+use kurbo::{Affine, Stroke};
+use parley::{Affinity, Cursor, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
 use style::values::computed::TextDecorationLine;
 
+use crate::SELECTION_COLOR;
+
 pub(crate) fn stroke_text<'a>(
-    scale: f64,
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
-    pos: Point,
+    transform: Affine,
 ) {
-    let transform = Affine::translate((pos.x * scale, pos.y * scale));
     for line in lines {
         for item in line.items() {
             if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                let mut x = glyph_run.offset();
-                let y = glyph_run.baseline();
-
                 let run = glyph_run.run();
                 let font = run.font();
                 let font_size = run.font_size();
@@ -59,16 +56,10 @@ pub(crate) fn stroke_text<'a>(
                     1.0, // alpha
                     transform,
                     glyph_xform,
-                    glyph_run.glyphs().map(|glyph| {
-                        let gx = x + glyph.x;
-                        let gy = y - glyph.y;
-                        x += glyph.advance;
-
-                        anyrender::Glyph {
-                            id: glyph.id as _,
-                            x: gx,
-                            y: gy,
-                        }
+                    glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+                        id: glyph.id as _,
+                        x: glyph.x,
+                        y: glyph.y,
                     }),
                 );
 
@@ -97,4 +88,23 @@ pub(crate) fn stroke_text<'a>(
             }
         }
     }
+}
+
+/// Draw selection highlight rectangles for the given byte range in a layout.
+/// Uses Parley's Selection type for accurate geometry calculation.
+pub(crate) fn draw_text_selection(
+    scene: &mut impl PaintScene,
+    layout: &Layout<TextBrush>,
+    transform: Affine,
+    selection_start: usize,
+    selection_end: usize,
+) {
+    let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
+    let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
+    let selection = Selection::new(anchor, focus);
+
+    selection.geometry_with(layout, |rect, _line_idx| {
+        let rect = kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1);
+        scene.fill(Fill::NonZero, transform, SELECTION_COLOR, None, &rect);
+    });
 }

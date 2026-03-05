@@ -1,11 +1,16 @@
 use std::{ops::Range, sync::Arc};
 
+use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
+use style::properties::style_structs::Border;
+use style::servo_arc::Arc as ServoArc;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
-use style::{Atom, computed_values::table_layout::T as TableLayout};
+use style::{
+    Atom, computed_values::border_collapse::T as BorderCollapse,
+    computed_values::table_layout::T as TableLayout,
+};
 use taffy::{
-    Dimension, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction, compute_leaf_layout,
-    style_helpers,
+    DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction, style_helpers,
 };
 
 use crate::BaseDocument;
@@ -20,28 +25,40 @@ pub struct TableTreeWrapper<'doc> {
 
 #[derive(Debug, Clone)]
 pub struct TableContext {
-    style: taffy::Style<Atom>,
-    items: Vec<TableItem>,
+    pub style: taffy::Style<Atom>,
+    pub cells: Vec<TableCell>,
+    pub rows: Vec<TableRow>,
+    pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo>>,
+    pub border_style: Option<ServoArc<Border>>,
+    pub border_collapse: BorderCollapse,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub enum TableItemKind {
-    Row,
-    Cell,
+// #[derive(Debug, Clone, Eq, PartialEq)]
+// pub enum TableItemKind {
+//     Row,
+//     Cell,
+// }
+
+#[derive(Debug, Clone)]
+pub struct TableCell {
+    // kind: TableItemKind,
+    node_id: usize,
+    style: taffy::Style<Atom>,
 }
 
 #[derive(Debug, Clone)]
-pub struct TableItem {
-    kind: TableItemKind,
-    node_id: usize,
-    style: taffy::Style<Atom>,
+pub struct TableRow {
+    // kind: TableItemKind,
+    pub node_id: usize,
+    pub height: f32,
 }
 
 pub(crate) fn build_table_context(
     doc: &mut BaseDocument,
     table_root_node_id: usize,
 ) -> (TableContext, Vec<usize>) {
-    let mut items: Vec<TableItem> = Vec::new();
+    let mut cells: Vec<TableCell> = Vec::new();
+    let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
     let mut col = 0u16;
 
@@ -54,6 +71,7 @@ pub(crate) fn build_table_context(
     };
 
     let mut style = stylo_taffy::to_taffy_style(&stylo_styles);
+    style.item_is_table = true;
     style.grid_auto_columns = Vec::new();
     style.grid_auto_rows = Vec::new();
 
@@ -62,47 +80,96 @@ pub(crate) fn build_table_context(
         TableLayout::Auto => false,
     };
 
+    let border_collapse = stylo_styles.clone_border_collapse();
+    let border_spacing = stylo_styles.clone_border_spacing().0;
+
     drop(stylo_styles);
 
-    let mut column_sizes: Vec<taffy::Dimension> = Vec::new();
+    let mut column_sizes: Vec<taffy::TrackSizingFunction> = Vec::new();
+    let mut first_cell_border: Option<ServoArc<Border>> = None;
     for child_id in children.iter().copied() {
         collect_table_cells(
             doc,
             child_id,
             is_fixed,
+            border_collapse,
             &mut row,
             &mut col,
-            &mut items,
+            &mut cells,
+            &mut rows,
             &mut column_sizes,
+            &mut first_cell_border,
         );
     }
     column_sizes.resize(col as usize, style_helpers::auto());
 
-    style.grid_template_columns = column_sizes
-        .into_iter()
-        .map(|dim| TrackSizingFunction::from(dim).into())
-        .collect();
+    style.grid_template_columns = column_sizes.into_iter().map(|dim| dim.into()).collect();
     style.grid_template_rows = vec![style_helpers::auto(); row as usize];
 
-    let layout_children = items
-        .iter()
-        .filter(|item| item.kind == TableItemKind::Cell)
-        .map(|cell| cell.node_id)
-        .collect();
+    style.gap = match border_collapse {
+        BorderCollapse::Separate => taffy::Size {
+            width: style_helpers::length(border_spacing.width.px()),
+            height: style_helpers::length(border_spacing.height.px()),
+        },
+        BorderCollapse::Collapse => first_cell_border
+            .as_ref()
+            .map(|border| {
+                let x = border
+                    .border_left_width
+                    .0
+                    .max(border.border_right_width.0)
+                    .to_f32_px();
+                let y = border
+                    .border_top_width
+                    .0
+                    .max(border.border_bottom_width.0)
+                    .to_f32_px();
+                taffy::Size {
+                    width: style_helpers::length(x),
+                    height: style_helpers::length(y),
+                }
+            })
+            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
+    };
+
+    if border_collapse == BorderCollapse::Collapse {
+        style.border = taffy::Rect {
+            left: style.gap.width,
+            right: style.gap.width,
+            top: style.gap.height,
+            bottom: style.gap.height,
+        };
+    }
+
+    let layout_children = cells.iter().map(|cell| cell.node_id).collect();
     let root_node = &mut doc.nodes[table_root_node_id];
     root_node.children = children;
 
-    (TableContext { style, items }, layout_children)
+    (
+        TableContext {
+            style,
+            cells,
+            rows,
+            computed_grid_info: AtomicRefCell::new(None),
+            border_collapse,
+            border_style: first_cell_border,
+        },
+        layout_children,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_table_cells(
     doc: &mut BaseDocument,
     node_id: usize,
     is_fixed: bool,
+    border_collapse: BorderCollapse,
     row: &mut u16,
     col: &mut u16,
-    cells: &mut Vec<TableItem>,
-    columns: &mut Vec<Dimension>,
+    cells: &mut Vec<TableCell>,
+    rows: &mut Vec<TableRow>,
+    columns: &mut Vec<TrackSizingFunction>,
+    first_cell_border: &mut Option<ServoArc<Border>>,
 ) {
     let node = &doc.nodes[node_id];
 
@@ -111,7 +178,8 @@ pub(crate) fn collect_table_cells(
     }
 
     let Some(display) = node.primary_styles().map(|s| s.clone_display()) else {
-        println!("Ignoring table descendent because it has no styles");
+        #[cfg(feature = "tracing")]
+        tracing::info!("Ignoring table descendent because it has no styles");
         return;
     };
 
@@ -129,7 +197,18 @@ pub(crate) fn collect_table_cells(
             for child_id in children.iter().copied() {
                 doc.nodes[child_id]
                     .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                collect_table_cells(doc, child_id, is_fixed, row, col, cells, columns);
+                collect_table_cells(
+                    doc,
+                    child_id,
+                    is_fixed,
+                    border_collapse,
+                    row,
+                    col,
+                    cells,
+                    rows,
+                    columns,
+                    first_cell_border,
+                );
             }
             doc.nodes[node_id].children = children;
         }
@@ -138,27 +217,25 @@ pub(crate) fn collect_table_cells(
             *row += 1;
             *col = 0;
 
-            {
-                let stylo_style = &node.primary_styles().unwrap();
-                let mut style = stylo_taffy::to_taffy_style(stylo_style);
-                style.grid_column = taffy::Line {
-                    start: style_helpers::line(0),
-                    end: style_helpers::line(-1),
-                };
-                style.grid_row = taffy::Line {
-                    start: style_helpers::line(*row as i16),
-                    end: style_helpers::span(1),
-                };
-                cells.push(TableItem {
-                    kind: TableItemKind::Row,
-                    node_id,
-                    style,
-                });
-            }
+            rows.push(TableRow {
+                node_id,
+                height: 0.0,
+            });
 
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
-                collect_table_cells(doc, child_id, is_fixed, row, col, cells, columns);
+                collect_table_cells(
+                    doc,
+                    child_id,
+                    is_fixed,
+                    border_collapse,
+                    row,
+                    col,
+                    cells,
+                    rows,
+                    columns,
+                    first_cell_border,
+                );
             }
             doc.nodes[node_id].children = children;
         }
@@ -171,6 +248,10 @@ pub(crate) fn collect_table_cells(
                 .unwrap_or(1);
             let mut style = stylo_taffy::to_taffy_style(stylo_style);
 
+            if first_cell_border.is_none() {
+                *first_cell_border = Some(stylo_style.clone_border());
+            }
+
             // TODO: account for padding/border/margin
             if *row == 1 {
                 let column = match style.size.width.tag() {
@@ -180,25 +261,22 @@ pub(crate) fn collect_table_cells(
                         style_helpers::length(len + padding.left + padding.right)
                     }
                     taffy::CompactLength::PERCENT_TAG => {
-                        style_helpers::percent(style.size.width.value())
+                        if is_fixed {
+                            style_helpers::percent(style.size.width.value())
+                        } else {
+                            style_helpers::auto()
+                        }
                     }
                     taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
                     _ => unreachable!(),
                 };
                 columns.push(column);
-            } else if !is_fixed
-                && (*col as usize) < columns.len()
-                && taffy::CompactLength::LENGTH_TAG == style.size.width.tag()
-            {
-                let new_len = style.size.width.value();
-                let tag = columns[*col as usize].tag();
-                let value = columns[*col as usize].value();
-                columns[*col as usize] = match tag {
-                    taffy::CompactLength::LENGTH_TAG => style_helpers::length(value.max(new_len)),
-                    taffy::CompactLength::AUTO_TAG => style_helpers::length(new_len),
-                    taffy::CompactLength::PERCENT_TAG => style_helpers::percent(value),
-                    _ => unreachable!(),
-                }
+            }
+
+            // Zero-out cell borders is BorderCollapse is Collapse
+            // Borders are handled at the table level in this mode
+            if border_collapse == BorderCollapse::Collapse {
+                style.border = taffy::Rect::ZERO.map(style_helpers::length);
             }
 
             style.grid_column = taffy::Line {
@@ -210,11 +288,7 @@ pub(crate) fn collect_table_cells(
                 end: style_helpers::span(1),
             };
             style.size.width = style_helpers::auto();
-            cells.push(TableItem {
-                kind: TableItemKind::Cell,
-                node_id,
-                style,
-            });
+            cells.push(TableCell { node_id, style });
 
             *col += colspan;
         }
@@ -258,12 +332,12 @@ impl taffy::TraversePartialTree for TableTreeWrapper<'_> {
 
     #[inline(always)]
     fn child_ids(&self, _node_id: taffy::NodeId) -> Self::ChildIter<'_> {
-        RangeIter(0..self.ctx.items.len())
+        RangeIter(0..self.ctx.cells.len())
     }
 
     #[inline(always)]
-    fn child_count(&self, node_id: taffy::NodeId) -> usize {
-        self.doc.child_count(node_id)
+    fn child_count(&self, _node_id: taffy::NodeId) -> usize {
+        self.ctx.cells.len()
     }
 
     #[inline(always)]
@@ -290,7 +364,7 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
-        let node_id = taffy::NodeId::from(self.ctx.items[usize::from(node_id)].node_id);
+        let node_id = taffy::NodeId::from(self.ctx.cells[usize::from(node_id)].node_id);
         self.doc.set_unrounded_layout(node_id, layout)
     }
 
@@ -299,18 +373,9 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_> {
         node_id: taffy::NodeId,
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
-        let cell = &self.ctx.items[usize::from(node_id)];
-        match cell.kind {
-            TableItemKind::Row => {
-                compute_leaf_layout(inputs, &cell.style, resolve_calc_value, |_, _| {
-                    taffy::Size::ZERO
-                })
-            }
-            TableItemKind::Cell => {
-                let node_id = taffy::NodeId::from(cell.node_id);
-                self.doc.compute_child_layout(node_id, inputs)
-            }
-        }
+        let cell = &self.ctx.cells[usize::from(node_id)];
+        let node_id = taffy::NodeId::from(cell.node_id);
+        self.doc.compute_child_layout(node_id, inputs)
     }
 }
 
@@ -330,6 +395,14 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_> {
     }
 
     fn get_grid_child_style(&self, child_node_id: taffy::NodeId) -> Self::GridItemStyle<'_> {
-        &self.ctx.items[usize::from(child_node_id)].style
+        &self.ctx.cells[usize::from(child_node_id)].style
+    }
+
+    fn set_detailed_grid_info(
+        &mut self,
+        _node_id: taffy::NodeId,
+        detailed_grid_info: DetailedGridInfo,
+    ) {
+        *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
     }
 }

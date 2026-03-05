@@ -4,11 +4,11 @@ use std::ops::{Deref, DerefMut};
 
 use crate::document::make_device;
 use crate::layout::damage::ALL_DAMAGE;
-use crate::net::{CssHandler, ImageHandler};
+use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::util::ImageType;
 use crate::{
-    Attribute, BaseDocument, ElementData, Node, NodeData, QualName, local_name, qual_name,
+    Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name, qual_name,
 };
 use blitz_traits::net::Request;
 use blitz_traits::shell::Viewport;
@@ -150,7 +150,7 @@ impl DocumentMutator<'_> {
     // Node mutation methods
 
     pub fn set_node_text(&mut self, node_id: usize, value: &str) {
-        let node = self.doc.get_node_mut(node_id).unwrap();
+        let node = &mut self.doc.nodes[node_id];
 
         let text = match node.data {
             NodeData::Text(ref mut text) => text,
@@ -163,13 +163,27 @@ impl DocumentMutator<'_> {
             text.content.clear();
             text.content.push_str(value);
             node.insert_damage(ALL_DAMAGE);
-            let parent = node.parent;
-            self.maybe_record_node(parent);
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            // Without this, the traversal may skip nodes with pending damage.
+            node.mark_ancestors_dirty();
+            let parent_id = node.parent;
+
+            // Also insert damage on the parent element, since text content changes
+            // affect the parent's layout (text may wrap differently, change size, etc.)
+            if let Some(parent_id) = parent_id {
+                let parent = &mut self.doc.nodes[parent_id];
+                parent.insert_damage(ALL_DAMAGE);
+            }
+
+            self.maybe_record_node(parent_id);
         }
     }
 
     pub fn append_text_to_node(&mut self, node_id: usize, text: &str) -> Result<(), AppendTextErr> {
-        match self.doc.nodes[node_id].text_data_mut() {
+        let node = &mut self.doc.nodes[node_id];
+        node.insert_damage(ALL_DAMAGE);
+        node.mark_ancestors_dirty();
+        match node.text_data_mut() {
             Some(data) => {
                 data.content += text;
                 Ok(())
@@ -215,6 +229,11 @@ impl DocumentMutator<'_> {
             }
         }
 
+        // Mark ancestors dirty so the style traversal visits this subtree.
+        // Without this, the traversal may skip nodes with pending RestyleHint/damage
+        // because it uses dirty_descendants flags to determine which subtrees to visit.
+        self.doc.nodes[node_id].mark_ancestors_dirty();
+
         let node = &mut self.doc.nodes[node_id];
 
         let NodeData::Element(ref mut element) = node.data else {
@@ -244,6 +263,12 @@ impl DocumentMutator<'_> {
 
         if *attr == local_name!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+            node.mark_style_attr_updated();
+            return;
+        }
+
+        if *attr == local_name!("disabled") && element.can_be_disabled() {
+            node.disable();
             return;
         }
 
@@ -276,6 +301,10 @@ impl DocumentMutator<'_> {
         }
         drop(stylo_element_data);
 
+        // Mark ancestors dirty so the style traversal visits this subtree.
+        // Without this, the traversal may skip nodes with pending RestyleHint/damage.
+        node.mark_ancestors_dirty();
+
         let Some(element) = node.element_data_mut() else {
             return;
         };
@@ -303,8 +332,15 @@ impl DocumentMutator<'_> {
 
         let tag = &element.name.local;
         let attr = &name.local;
+
+        if *attr == local_name!("disabled") && element.can_be_disabled() {
+            node.enable();
+            return;
+        }
+
         if *attr == local_name!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+            node.mark_style_attr_updated();
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.recompute_is_animating = true;
         } else if (tag, attr) == tag_and_attr!("link", "href") {
@@ -320,6 +356,14 @@ impl DocumentMutator<'_> {
         self.doc.remove_style_property(node_id, name)
     }
 
+    pub fn set_sub_document(&mut self, node_id: usize, sub_document: Box<dyn Document>) {
+        self.doc.set_sub_document(node_id, sub_document)
+    }
+
+    pub fn remove_sub_document(&mut self, node_id: usize) {
+        self.doc.remove_sub_document(node_id)
+    }
+
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: usize) {
         let node = &mut self.doc.nodes[node_id];
@@ -328,6 +372,8 @@ impl DocumentMutator<'_> {
         if let Some(parent_id) = node.parent.take() {
             let parent = &mut self.doc.nodes[parent_id];
             parent.insert_damage(ALL_DAMAGE);
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            parent.mark_ancestors_dirty();
             parent.children.retain(|id| *id != node_id);
             self.maybe_record_node(parent_id);
         }
@@ -335,20 +381,10 @@ impl DocumentMutator<'_> {
         self.process_removed_subtree(node_id);
     }
 
-    fn remove_node_ignoring_parent(&mut self, node_id: usize) -> Option<Node> {
-        let mut node = self.doc.nodes.try_remove(node_id);
-        if let Some(node) = &mut node {
-            for &child in &node.children {
-                self.remove_node_ignoring_parent(child);
-            }
-        }
-        node
-    }
-
     pub fn remove_and_drop_node(&mut self, node_id: usize) -> Option<Node> {
         self.process_removed_subtree(node_id);
 
-        let node = self.remove_node_ignoring_parent(node_id);
+        let node = self.doc.drop_node_ignoring_parent(node_id);
 
         // Update child_idx values
         if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
@@ -361,6 +397,8 @@ impl DocumentMutator<'_> {
                 if let Some(data) = &mut *parent.stylo_element_data.borrow_mut() {
                     data.hint |= RestyleHint::restyle_subtree();
                 }
+                // Mark ancestors dirty so the style traversal visits this subtree.
+                parent.mark_ancestors_dirty();
             }
 
             parent.children.retain(|id| *id != node_id);
@@ -379,12 +417,14 @@ impl DocumentMutator<'_> {
             if let Some(data) = &mut *parent.stylo_element_data.borrow_mut() {
                 data.hint |= RestyleHint::restyle_subtree();
             }
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            parent.mark_ancestors_dirty();
         }
 
         let children = mem::take(&mut parent.children);
         for child_id in children {
             self.process_removed_subtree(child_id);
-            let _ = self.remove_node_ignoring_parent(child_id);
+            let _ = self.doc.drop_node_ignoring_parent(child_id);
         }
         self.maybe_record_node(node_id);
     }
@@ -430,6 +470,8 @@ impl DocumentMutator<'_> {
             if let Some(data) = &mut *new_parent.stylo_element_data.borrow_mut() {
                 data.hint |= RestyleHint::restyle_subtree();
             }
+            // Mark ancestors dirty so the style traversal visits this subtree.
+            new_parent.mark_ancestors_dirty();
         }
 
         insert_children_fn(new_parent, child_ids);
@@ -452,6 +494,8 @@ impl DocumentMutator<'_> {
                     if let Some(data) = &mut *old_parent.stylo_element_data.borrow_mut() {
                         data.hint |= RestyleHint::restyle_subtree();
                     }
+                    // Mark ancestors dirty so the style traversal visits this subtree.
+                    old_parent.mark_ancestors_dirty();
                 }
 
                 old_parent.children.retain(|id| *id != child_id);
@@ -592,6 +636,27 @@ impl<'doc> DocumentMutator<'doc> {
             let node = &mut doc.nodes[node_id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, false);
 
+            // Clear hover state if this node was being hovered.
+            // This prevents stale hover_node_id references.
+            if doc.hover_node_id == Some(node_id) {
+                doc.hover_node_id = None;
+                doc.hover_node_is_text = false;
+            }
+
+            // Clear active state if this node was active
+            // This prevents stale active_node_id references.
+            if doc.active_node_id == Some(node_id) {
+                doc.active_node_id = None;
+            }
+
+            // Remove any snapshot for this node to prevent stale snapshot references
+            // during style invalidation.
+            if node.has_snapshot {
+                let opaque_id = style::dom::TNode::opaque(&&*node);
+                doc.snapshots.remove(&opaque_id);
+                node.has_snapshot = false;
+            }
+
             // If the node has an "id" attribute remove it from the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")) {
                 doc.nodes_to_id.remove(id_attr);
@@ -602,6 +667,7 @@ impl<'doc> DocumentMutator<'doc> {
             };
 
             match &element.special_data {
+                SpecialElementData::SubDocument(_) => {}
                 SpecialElementData::Stylesheet(_) => self
                     .eager_op_queue
                     .push(SpecialOp::UnloadStylesheet(node_id)),
@@ -660,12 +726,17 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.net_provider.fetch(
             self.doc.id(),
             Request::get(url.clone()),
-            Box::new(CssHandler {
-                node: target_id,
-                source_url: url,
-                guard: self.doc.guard.clone(),
-                provider: self.doc.net_provider.clone(),
-            }),
+            ResourceHandler::boxed(
+                self.doc.tx.clone(),
+                self.doc.id(),
+                Some(node.id),
+                self.doc.shell_provider.clone(),
+                StylesheetHandler {
+                    source_url: url,
+                    guard: self.doc.guard.clone(),
+                    net_provider: self.doc.net_provider.clone(),
+                },
+            ),
         );
     }
 
@@ -692,10 +763,45 @@ impl<'doc> DocumentMutator<'doc> {
         if let Some(raw_src) = node.attr(local_name!("src")) {
             if !raw_src.is_empty() {
                 let src = self.doc.resolve_url(raw_src);
+                let src_string = src.as_str();
+
+                // Check cache first
+                if let Some(cached_image) = self.doc.image_cache.get(src_string) {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!("Loading image {src_string} from cache");
+                    let node = &mut self.doc.nodes[target_id];
+                    node.element_data_mut().unwrap().special_data =
+                        SpecialElementData::Image(Box::new(cached_image.clone()));
+                    node.cache.clear();
+                    node.insert_damage(ALL_DAMAGE);
+                    return;
+                }
+
+                // Check if there's already a pending request for this URL
+                if let Some(waiting_list) = self.doc.pending_images.get_mut(src_string) {
+                    #[cfg(feature = "tracing")]
+                    tracing::info!("Image {src_string} already pending, queueing node {target_id}");
+                    waiting_list.push((target_id, ImageType::Image));
+                    return;
+                }
+
+                // Start fetch and track as pending
+                #[cfg(feature = "tracing")]
+                tracing::info!("Fetching image {src_string}");
+                self.doc
+                    .pending_images
+                    .insert(src_string.to_string(), vec![(target_id, ImageType::Image)]);
+
                 self.doc.net_provider.fetch(
                     self.doc.id(),
                     Request::get(src),
-                    Box::new(ImageHandler::new(target_id, ImageType::Image)),
+                    ResourceHandler::boxed(
+                        self.doc.tx.clone(),
+                        self.doc.id(),
+                        None, // Don't pass node_id, we'll handle it via pending_images
+                        self.doc.shell_provider.clone(),
+                        ImageHandler::new(ImageType::Image),
+                    ),
                 );
             }
         }
@@ -782,12 +888,15 @@ fn set_input_checked_state(element: &mut ElementData, value: String) {
 /// And syncs it back to stylist on drop.
 pub struct ViewportMut<'doc> {
     doc: &'doc mut BaseDocument,
-    initial_scale: f64,
+    initial_viewport: Viewport,
 }
 impl ViewportMut<'_> {
     pub fn new(doc: &mut BaseDocument) -> ViewportMut<'_> {
-        let initial_scale = doc.viewport.scale_f64();
-        ViewportMut { doc, initial_scale }
+        let initial_viewport = doc.viewport.clone();
+        ViewportMut {
+            doc,
+            initial_viewport,
+        }
     }
 }
 impl Deref for ViewportMut<'_> {
@@ -804,13 +913,126 @@ impl DerefMut for ViewportMut<'_> {
 }
 impl Drop for ViewportMut<'_> {
     fn drop(&mut self) {
+        if self.doc.viewport == self.initial_viewport {
+            return;
+        }
+
         self.doc
             .set_stylist_device(make_device(&self.doc.viewport, self.doc.font_ctx.clone()));
         self.doc.scroll_viewport_by(0.0, 0.0); // Clamp scroll offset
 
-        let scale_has_changed = self.doc.viewport().scale_f64() != self.initial_scale;
+        let scale_has_changed =
+            self.doc.viewport().scale_f64() != self.initial_viewport.scale_f64();
         if scale_has_changed {
             self.doc.invalidate_inline_contexts();
+            self.doc.shell_provider.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use style_dom::ElementState;
+
+    use crate::{Attribute, BaseDocument, DocumentConfig, ElementData, NodeData, qual_name};
+
+    #[test]
+    fn mutator_remove_disabled() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let id = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("button"),
+            vec![Attribute {
+                name: qual_name!("disabled"),
+                value: "".into(),
+            }],
+        )));
+
+        let node = document.get_node(id).unwrap();
+        assert!(
+            node.element_state.contains(ElementState::DISABLED),
+            "form node is disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is not enabled yet"
+        );
+
+        let mut mutator = document.mutate();
+        mutator.clear_attribute(id, qual_name!("disabled"));
+        drop(mutator);
+
+        let node = document.get_node(id).unwrap();
+        assert!(
+            !node.element_state.contains(ElementState::DISABLED),
+            "form node is no longer disabled"
+        );
+        assert!(
+            node.element_state.contains(ElementState::ENABLED),
+            "form node is enabled"
+        );
+    }
+
+    #[test]
+    fn mutator_set_disabled() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let id = document.create_node(NodeData::Element(ElementData::new(
+            qual_name!("button"),
+            vec![],
+        )));
+
+        let node = document.get_node(id).unwrap();
+        assert!(
+            !node.element_state.contains(ElementState::DISABLED),
+            "form node is not disabled"
+        );
+        assert!(
+            node.element_state.contains(ElementState::ENABLED),
+            "form node is enabled"
+        );
+
+        let mut mutator = document.mutate();
+        mutator.set_attribute(id, qual_name!("disabled"), "");
+        drop(mutator);
+
+        let node = document.get_node(id).unwrap();
+
+        assert!(
+            node.element_state.contains(ElementState::DISABLED),
+            "form node is disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is no longer enabled enabled"
+        );
+    }
+
+    #[test]
+    fn mutator_set_disabled_invalid_node() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let id = document.create_node(NodeData::Element(ElementData::new(qual_name!("a"), vec![])));
+
+        let node = document.get_node(id).unwrap();
+        assert!(
+            !node.element_state.contains(ElementState::DISABLED),
+            "form node is not disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is enabled"
+        );
+
+        let mut mutator = document.mutate();
+        mutator.set_attribute(id, qual_name!("disabled"), "");
+        drop(mutator);
+
+        let node = document.get_node(id).unwrap();
+        assert!(
+            !node.element_state.contains(ElementState::DISABLED),
+            "form node is not disabled"
+        );
+        assert!(
+            !node.element_state.contains(ElementState::ENABLED),
+            "form node is enabled"
+        );
     }
 }

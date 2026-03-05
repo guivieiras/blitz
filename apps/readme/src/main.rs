@@ -15,13 +15,20 @@ mod markdown {
     pub(crate) use pulldown_cmark::*;
 }
 
+#[cfg(feature = "skia")]
+use anyrender_skia::SkiaWindowRenderer as WindowRenderer;
+#[cfg(feature = "skia-pixels")]
+use anyrender_skia::raster::SkiaRasterWindowRenderer as WindowRenderer;
+#[cfg(feature = "skia-softbuffer")]
+use anyrender_skia::raster::SkiaRasterWindowRenderer as WindowRenderer;
 #[cfg(feature = "gpu")]
 use anyrender_vello::VelloWindowRenderer as WindowRenderer;
 #[cfg(feature = "cpu-base")]
 use anyrender_vello_cpu::VelloCpuWindowRenderer as WindowRenderer;
+#[cfg(feature = "hybrid")]
+use anyrender_vello_hybrid::VelloHybridWindowRenderer as WindowRenderer;
 
 use blitz_dom::DocumentConfig;
-use blitz_dom::net::Resource;
 use blitz_html::HtmlDocument;
 use blitz_net::Provider;
 use blitz_traits::navigation::{NavigationOptions, NavigationProvider};
@@ -30,31 +37,30 @@ use markdown::{BLITZ_MD_STYLES, GITHUB_MD_STYLES, markdown_to_html};
 use notify::{Error as NotifyError, Event as NotifyEvent, RecursiveMode, Watcher as _};
 use readme_application::{ReadmeApplication, ReadmeEvent};
 
-use blitz_shell::{
-    BlitzShellEvent, BlitzShellNetCallback, WindowConfig, create_default_event_loop,
-};
+use blitz_shell::{BlitzShellEvent, BlitzShellProxy, WindowConfig, create_default_event_loop};
 use std::env::current_dir;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use url::Url;
-use winit::event_loop::EventLoopProxy;
 use winit::window::WindowAttributes;
 
 struct ReadmeNavigationProvider {
-    proxy: EventLoopProxy<BlitzShellEvent>,
+    proxy: BlitzShellProxy,
 }
 
 impl NavigationProvider for ReadmeNavigationProvider {
     fn navigate_to(&self, opts: NavigationOptions) {
-        let _ = self
-            .proxy
+        self.proxy
             .send_event(BlitzShellEvent::Navigate(Box::new(opts)));
     }
 }
 
 fn main() {
+    #[cfg(feature = "tracing")]
+    tracing_subscriber::fmt::init();
+
     let raw_url = std::env::args().nth(1).unwrap_or_else(|| {
         let cwd = current_dir().unwrap();
         format!("{}", cwd.display())
@@ -69,10 +75,11 @@ fn main() {
     let _guard = rt.enter();
 
     let event_loop = create_default_event_loop();
-    let proxy = event_loop.create_proxy();
+    let winit_proxy = event_loop.create_proxy();
+    let (proxy, event_queue) = BlitzShellProxy::new(winit_proxy);
 
-    let net_callback = BlitzShellNetCallback::shared(proxy.clone());
-    let net_provider = Arc::new(Provider::new(net_callback));
+    let net_waker = Some(Arc::new(proxy.clone()) as _);
+    let net_provider = Arc::new(Provider::new(net_waker));
 
     let (base_url, contents, is_md, file_path) =
         rt.block_on(fetch(&raw_url, Arc::clone(&net_provider)));
@@ -93,7 +100,6 @@ fn main() {
 
     // println!("{html}");
 
-    let proxy = event_loop.create_proxy();
     let navigation_provider = ReadmeNavigationProvider {
         proxy: proxy.clone(),
     };
@@ -116,6 +122,7 @@ fn main() {
     // Create application
     let mut application = ReadmeApplication::new(
         proxy.clone(),
+        event_queue,
         raw_url.clone(),
         net_provider,
         navigation_provider,
@@ -126,7 +133,7 @@ fn main() {
         let mut watcher =
             notify::recommended_watcher(move |_: Result<NotifyEvent, NotifyError>| {
                 let event = BlitzShellEvent::Embedder(Arc::new(ReadmeEvent));
-                proxy.send_event(event).unwrap();
+                proxy.send_event(event);
             })
             .unwrap();
 
@@ -140,12 +147,12 @@ fn main() {
     }
 
     // Run event loop
-    event_loop.run_app(&mut application).unwrap()
+    event_loop.run_app(application).unwrap()
 }
 
 async fn fetch(
     raw_url: &str,
-    net_provider: Arc<Provider<Resource>>,
+    net_provider: Arc<Provider>,
 ) -> (String, String, bool, Option<PathBuf>) {
     if let Ok(url) = Url::parse(raw_url) {
         match url.scheme() {
@@ -164,7 +171,7 @@ async fn fetch(
 
 async fn fetch_url(
     url: Url,
-    net_provider: Arc<Provider<Resource>>,
+    net_provider: Arc<Provider>,
 ) -> (String, String, bool, Option<PathBuf>) {
     let (tx, rx) = oneshot::channel();
 

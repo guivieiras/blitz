@@ -8,13 +8,22 @@ pub struct ClipboardError;
 
 /// Abstraction over windowing / operating system ("shell") functionality that allows a Blitz document
 /// to access that functionality without depending on a specific shell environment.
-pub trait ShellProvider {
+pub trait ShellProvider: Send + Sync + 'static {
     fn request_redraw(&self) {}
     fn set_cursor(&self, icon: CursorIcon) {
         let _ = icon;
     }
     fn set_window_title(&self, title: String) {
         let _ = title;
+    }
+    fn set_ime_enabled(&self, is_enabled: bool) {
+        let _ = is_enabled;
+    }
+    fn set_ime_cursor_area(&self, x: f32, y: f32, width: f32, height: f32) {
+        let _ = x;
+        let _ = y;
+        let _ = width;
+        let _ = height;
     }
     fn get_clipboard_text(&self) -> Result<String, ClipboardError> {
         Err(ClipboardError)
@@ -38,14 +47,14 @@ pub struct DummyShellProvider;
 impl ShellProvider for DummyShellProvider {}
 
 /// The system color scheme (light and dark mode)
-#[derive(Default, Debug, Clone, Copy)]
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
 pub enum ColorScheme {
     #[default]
     Light,
     Dark,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Viewport {
     pub color_scheme: ColorScheme,
     pub window_size: (u32, u32),

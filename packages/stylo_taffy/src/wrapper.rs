@@ -4,7 +4,6 @@ use std::ops::Deref;
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
 use style::{Atom, OwnedSlice};
-use taffy::prelude::FromLength;
 
 #[cfg(feature = "grid")]
 use style::values::{
@@ -138,13 +137,21 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
         let border_styles = self.0.get_border();
         taffy::Rect {
-            left: taffy::LengthPercentage::from_length(border_styles.border_left_width.to_f32_px()),
-            right: taffy::LengthPercentage::from_length(
-                border_styles.border_right_width.to_f32_px(),
+            left: convert::border(
+                &border_styles.border_left_width,
+                border_styles.border_left_style,
             ),
-            top: taffy::LengthPercentage::from_length(border_styles.border_top_width.to_f32_px()),
-            bottom: taffy::LengthPercentage::from_length(
-                border_styles.border_bottom_width.to_f32_px(),
+            right: convert::border(
+                &border_styles.border_right_width,
+                border_styles.border_right_style,
+            ),
+            top: convert::border(
+                &border_styles.border_top_width,
+                border_styles.border_top_style,
+            ),
+            bottom: convert::border(
+                &border_styles.border_bottom_width,
+                border_styles.border_bottom_style,
             ),
         }
     }
@@ -192,7 +199,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffySt
 
     #[inline]
     fn align_content(&self) -> Option<taffy::AlignContent> {
-        convert::content_alignment(self.0.get_position().align_content.0)
+        convert::content_alignment(self.0.get_position().align_content)
     }
 
     #[inline]
@@ -202,7 +209,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffySt
 
     #[inline]
     fn justify_content(&self) -> Option<taffy::JustifyContent> {
-        convert::content_alignment(self.0.get_position().justify_content.0)
+        convert::content_alignment(self.0.get_position().justify_content)
     }
 }
 
@@ -226,7 +233,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxItemStyle for TaffyStyloSt
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
-        convert::item_alignment(self.0.get_position().align_self.0.0)
+        convert::item_alignment(self.0.get_position().align_self.0)
     }
 }
 
@@ -468,12 +475,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn align_content(&self) -> Option<taffy::AlignContent> {
-        convert::content_alignment(self.0.get_position().align_content.0)
+        convert::content_alignment(self.0.get_position().align_content)
     }
 
     #[inline]
     fn justify_content(&self) -> Option<taffy::JustifyContent> {
-        convert::content_alignment(self.0.get_position().justify_content.0)
+        convert::content_alignment(self.0.get_position().justify_content)
     }
 
     #[inline]
@@ -483,7 +490,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
 
     #[inline]
     fn justify_items(&self) -> Option<taffy::AlignItems> {
-        convert::item_alignment(self.0.get_position().justify_items.computed.0)
+        convert::item_alignment((self.0.get_position().justify_items.computed.0).0)
     }
 }
 
@@ -510,11 +517,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
 
     #[inline]
     fn align_self(&self) -> Option<taffy::AlignSelf> {
-        convert::item_alignment(self.0.get_position().align_self.0.0)
+        convert::item_alignment(self.0.get_position().align_self.0)
     }
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
-        convert::item_alignment(self.0.get_position().justify_self.0.0)
+        convert::item_alignment(self.0.get_position().justify_self.0)
     }
 }
