@@ -24,7 +24,8 @@ use blitz_traits::net::NetProvider;
 pub use dioxus_native_dom::*;
 
 use assets::DioxusNativeNetProvider;
-pub use dioxus_application::{DioxusNativeApplication, DioxusNativeEvent};
+pub use contexts::NativeContext;
+pub use dioxus_application::{CreateWindowEvent, DioxusNativeApplication, DioxusNativeEvent};
 pub use dioxus_renderer::DioxusNativeWindowRenderer;
 
 #[cfg(target_os = "android")]

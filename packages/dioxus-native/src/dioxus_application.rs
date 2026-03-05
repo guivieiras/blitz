@@ -1,18 +1,27 @@
 use blitz_shell::{BlitzApplication, BlitzShellProxy, View};
-use dioxus_core::{provide_context, ScopeId};
+use dioxus_core::{provide_context, Element, ScopeId, VirtualDom};
 use dioxus_history::{History, MemoryHistory};
 use std::rc::Rc;
 use std::sync::Arc;
+use anyrender::WindowRenderer;
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::WindowId;
+use winit::window::{WindowAttributes, WindowId};
 
 #[cfg(target_os = "macos")]
 use winit::platform::macos::ApplicationHandlerExtMacOS;
 
+#[cfg(feature = "net")]
+use blitz_traits::net::NetProvider;
+
+use crate::assets::DioxusNativeNetProvider;
+use crate::contexts::NativeContext;
+use crate::link_handler::DioxusNativeNavigationProvider;
 use crate::DioxusNativeWindowRenderer;
-use crate::{contexts::DioxusNativeDocument, BlitzShellEvent, DioxusDocument, WindowConfig};
+use crate::{
+    contexts::DioxusNativeDocument, BlitzShellEvent, DioxusDocument, DocumentConfig, WindowConfig,
+};
 
 /// Dioxus-native specific event type
 pub enum DioxusNativeEvent {
@@ -29,6 +38,13 @@ pub enum DioxusNativeEvent {
         attributes: Vec<(String, String)>,
         contents: Option<String>,
     },
+}
+
+/// Event for creating a new window at runtime.
+#[derive(Debug, Clone)]
+pub struct CreateWindowEvent {
+    pub app: fn() -> Element,
+    pub window_attributes: WindowAttributes,
 }
 
 pub struct DioxusNativeApplication {
@@ -50,6 +66,108 @@ impl DioxusNativeApplication {
 
     pub fn add_window(&mut self, window_config: WindowConfig<DioxusNativeWindowRenderer>) {
         self.inner.add_window(window_config);
+    }
+
+    fn setup_window_contexts_and_build(&self, window: &mut View<DioxusNativeWindowRenderer>) {
+        let winit_window = Arc::clone(&window.window);
+        let renderer = window.renderer.clone();
+        let window_id = window.window_id();
+        let doc = window.downcast_doc_mut::<DioxusDocument>();
+
+        doc.vdom.in_scope(ScopeId::ROOT, || {
+            let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
+                self.inner.proxy.clone(),
+                window_id,
+            ));
+            provide_context(shared);
+        });
+
+        let native_ctx = NativeContext::new(self.inner.proxy.clone(), window_id);
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(native_ctx));
+
+        // Add shell provider
+        let shell_provider = doc.inner.borrow().shell_provider.clone();
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
+
+        // Add history
+        let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
+
+        // Add renderer
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(renderer));
+
+        // Add winit window
+        doc.vdom
+            .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
+
+        // Queue rebuild and redraw.
+        doc.initial_build();
+        window.request_redraw();
+    }
+
+    fn spawn_runtime_window(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        create_event: &CreateWindowEvent,
+    ) {
+        let vdom = VirtualDom::new(create_event.app);
+
+        #[cfg(feature = "net")]
+        let net_provider = {
+            let net_waker = Some(Arc::new(self.inner.proxy.clone()) as _);
+            let inner_net_provider = Arc::new(blitz_net::Provider::new(net_waker));
+            vdom.provide_root_context(Arc::clone(&inner_net_provider));
+            Arc::new(DioxusNativeNetProvider::with_inner(
+                self.inner.proxy.clone(),
+                inner_net_provider as _,
+            )) as Arc<dyn NetProvider>
+        };
+
+        #[cfg(not(feature = "net"))]
+        let net_provider = DioxusNativeNetProvider::shared(self.inner.proxy.clone());
+
+        vdom.provide_root_context(Arc::clone(&net_provider));
+
+        #[cfg(feature = "html")]
+        let html_parser_provider = {
+            let html_parser = Arc::new(blitz_html::HtmlProvider) as _;
+            vdom.provide_root_context(Arc::clone(&html_parser));
+            Some(html_parser)
+        };
+        #[cfg(not(feature = "html"))]
+        let html_parser_provider = None;
+
+        let navigation_provider = Some(Arc::new(DioxusNativeNavigationProvider) as _);
+
+        let doc = DioxusDocument::new(
+            vdom,
+            DocumentConfig {
+                net_provider: Some(net_provider),
+                html_parser_provider,
+                navigation_provider,
+                ..Default::default()
+            },
+        );
+
+        let renderer = DioxusNativeWindowRenderer::new();
+        let config = WindowConfig::with_attributes(
+            Box::new(doc) as _,
+            renderer,
+            create_event.window_attributes.clone(),
+        );
+
+        let mut window = View::init(config, event_loop, &self.inner.proxy);
+        self.setup_window_contexts_and_build(&mut window);
+        window.resume();
+        if !window.renderer.is_active() {
+            return;
+        }
+
+        self.inner.windows.insert(window.window_id(), window);
     }
 
     fn handle_dioxus_native_event(
@@ -136,44 +254,8 @@ impl ApplicationHandler for DioxusNativeApplication {
 
         if let Some(config) = self.pending_window.take() {
             let mut window = View::init(config, event_loop, &self.inner.proxy);
-            let winit_window = Arc::clone(&window.window);
-            let renderer = window.renderer.clone();
+            self.setup_window_contexts_and_build(&mut window);
             let window_id = window.window_id();
-            let doc = window.downcast_doc_mut::<DioxusDocument>();
-
-            doc.vdom.in_scope(ScopeId::ROOT, || {
-                let shared: Rc<dyn dioxus_document::Document> = Rc::new(DioxusNativeDocument::new(
-                    self.inner.proxy.clone(),
-                    window_id,
-                ));
-                provide_context(shared);
-            });
-
-            // Add shell provider
-            let shell_provider = doc.inner.borrow().shell_provider.clone();
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(shell_provider));
-
-            // Add history
-            let history_provider: Rc<dyn History> = Rc::new(MemoryHistory::default());
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(history_provider));
-
-            // Add renderer
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(renderer));
-
-            // Add winit window
-            doc.vdom
-                .in_scope(ScopeId::ROOT, move || provide_context(winit_window));
-
-            // Queue rebuild
-            doc.initial_build();
-
-            // And then request redraw
-            window.request_redraw();
-
-            // todo(jon): we should actually mess with the pending windows instead of passing along the contexts
             self.inner.windows.insert(window_id, window);
         }
 
@@ -197,6 +279,10 @@ impl ApplicationHandler for DioxusNativeApplication {
         while let Ok(event) = self.inner.event_queue.try_recv() {
             match event {
                 BlitzShellEvent::Embedder(event) => {
+                    if let Some(event) = event.downcast_ref::<CreateWindowEvent>() {
+                        self.spawn_runtime_window(event_loop, event);
+                        continue;
+                    }
                     if let Some(event) = event.downcast_ref::<DioxusNativeEvent>() {
                         self.handle_dioxus_native_event(event_loop, event);
                     }

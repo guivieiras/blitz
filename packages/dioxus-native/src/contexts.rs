@@ -4,6 +4,37 @@ use winit::window::WindowId;
 
 use crate::DioxusNativeEvent;
 
+/// Public context providing access to the event loop proxy.
+/// This allows components to send custom events to the application.
+#[derive(Clone)]
+pub struct NativeContext {
+    proxy: BlitzShellProxy,
+    window_id: WindowId,
+}
+
+impl NativeContext {
+    /// Create a new NativeContext.
+    pub fn new(proxy: BlitzShellProxy, window_id: WindowId) -> Self {
+        Self { proxy, window_id }
+    }
+
+    /// Get a clone of the shell proxy.
+    pub fn proxy(&self) -> BlitzShellProxy {
+        self.proxy.clone()
+    }
+
+    /// Get the current window id.
+    pub fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
+    /// Send an arbitrary embedder event.
+    pub fn send_event<T: std::any::Any + Send + Sync + 'static>(&self, event: T) -> Result<(), ()> {
+        self.proxy.send_event(BlitzShellEvent::embedder_event(event));
+        Ok(())
+    }
+}
+
 pub struct DioxusNativeDocument {
     pub(crate) proxy: BlitzShellProxy,
     pub(crate) window: WindowId,
